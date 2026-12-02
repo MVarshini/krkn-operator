@@ -19,6 +19,8 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -302,6 +304,109 @@ func TestSendJobsSnapshot(t *testing.T) {
 
 	case <-time.After(time.Second):
 		t.Error("timeout waiting for snapshot message")
+	}
+}
+
+func TestJobsSnapshotsSortBeforePagination(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := krknv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, time.October, 2, 12, 0, 0, 0, time.UTC)
+	scenarioZ := &krknv1alpha1.KrknScenarioRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "sr-z", Namespace: "default", CreationTimestamp: metav1.NewTime(base)},
+		Spec:       krknv1alpha1.KrknScenarioRunSpec{CustomRunName: "zeta 2", OwnerUserID: "zoe"},
+		Status:     krknv1alpha1.KrknScenarioRunStatus{Phase: "Succeeded"},
+	}
+	graphM := &krknv1alpha1.KrknGraphRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "gr-m", Namespace: "default", CreationTimestamp: metav1.NewTime(base.Add(time.Hour))},
+		Spec:       krknv1alpha1.KrknGraphRunSpec{OwnerUserID: "alice"},
+		Status:     krknv1alpha1.KrknGraphRunStatus{Phase: "Running"},
+	}
+	graphB := &krknv1alpha1.KrknGraphRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "gr-b", Namespace: "default", CreationTimestamp: metav1.NewTime(base.Add(2 * time.Hour))},
+		Spec:       krknv1alpha1.KrknGraphRunSpec{OwnerUserID: "mike"},
+		Status:     krknv1alpha1.KrknGraphRunStatus{Phase: "Failed"},
+	}
+	scenarioA := &krknv1alpha1.KrknScenarioRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "sr-a", Namespace: "default", CreationTimestamp: metav1.NewTime(base.Add(3 * time.Hour))},
+		Spec:       krknv1alpha1.KrknScenarioRunSpec{CustomRunName: "alpha 10", OwnerUserID: "bob"},
+		Status:     krknv1alpha1.KrknScenarioRunStatus{Phase: "Pending"},
+	}
+	k8sClient := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(scenarioZ, graphM, graphB, scenarioA).Build()
+	cases := []struct {
+		field string
+		asc   []string
+	}{
+		{"createdAt", []string{"sr-z", "gr-m", "gr-b", "sr-a"}},
+		{"status", []string{"gr-b", "sr-a", "gr-m", "sr-z"}},
+		{"name", []string{"sr-a", "gr-b", "gr-m", "sr-z"}},
+		{"owner", []string{"gr-m", "sr-a", "gr-b", "sr-z"}},
+	}
+
+	for _, tc := range cases {
+		for _, direction := range []string{"asc", "desc"} {
+			want := slices.Clone(tc.asc)
+			if direction == "desc" {
+				slices.Reverse(want)
+			}
+			for page := 1; page <= 2; page++ {
+				for _, delivery := range []string{"subscribe", "broadcast"} {
+					t.Run(fmt.Sprintf("%s/%s/page%d/%s", tc.field, direction, page, delivery), func(t *testing.T) {
+						limit := 2
+						const subscriptionID = "sorted-jobs"
+						hub := NewHub()
+						client := &Client{
+							userID: "test-user", isAdmin: true, send: make(chan []byte, 1),
+							subscriptions:   map[string]map[string]bool{"jobs": {"*": true}},
+							paginationState: make(map[string]*PaginationClientState),
+						}
+						if delivery == "subscribe" {
+							handler := NewHandler(hub, k8sClient, "default", &mockAuthzChecker{}, nil)
+							handler.handleClientMessage(client, &ClientMessage{
+								Action: "subscribe", Resource: "jobs", Page: &page, Limit: &limit,
+								SortBy: tc.field, SortOrder: direction, SubscriptionID: subscriptionID,
+							})
+						} else {
+							client.paginationState["jobs"] = &PaginationClientState{
+								Page: page, Limit: limit, SortBy: tc.field, SortOrder: direction, SubscriptionID: subscriptionID,
+							}
+							hub.clients[client] = true
+							NewBroadcaster(hub, &mockAuthzChecker{}, k8sClient, "default").BroadcastJobsPageUpdate(context.Background())
+						}
+
+						select {
+						case data := <-client.send:
+							var message struct {
+								Resource       string                `json:"resource"`
+								Event          string                `json:"event"`
+								SubscriptionID string                `json:"subscriptionId"`
+								Data           WSUnifiedJobsSnapshot `json:"data"`
+								Pagination     *WSPaginationMeta     `json:"pagination"`
+							}
+							if err := json.Unmarshal(data, &message); err != nil {
+								t.Fatal(err)
+							}
+							if message.Resource != "jobs" || message.Event != "snapshot" || message.SubscriptionID != subscriptionID {
+								t.Fatalf("unexpected jobs message: %#v", message)
+							}
+							if message.Pagination == nil || *message.Pagination != (WSPaginationMeta{Page: page, Limit: limit, Total: 4, TotalPages: 2}) {
+								t.Fatalf("unexpected pagination: %#v", message.Pagination)
+							}
+							got := make([]string, 0, len(message.Data.Jobs))
+							for _, job := range message.Data.Jobs {
+								got = append(got, job.Name)
+							}
+							if expected := want[(page-1)*limit : page*limit]; !slices.Equal(got, expected) {
+								t.Fatalf("jobs = %v, want %v", got, expected)
+							}
+						case <-time.After(time.Second):
+							t.Fatal("timed out waiting for sorted jobs snapshot")
+						}
+					})
+				}
+			}
+		}
 	}
 }
 
